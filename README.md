@@ -3,7 +3,7 @@
 该服务实现两类 WalletConnect 角色：
 
 1. 启动时作为 dApp，展示控制台二维码，让你用主钱包扫码连接（作为签名授权来源）。
-2. 运行中作为 Wallet，连接其他 dApp 的 `wc:` 登录链接，并把签名请求转发给主钱包确认。
+2. 运行中作为 Wallet，连接其他 dApp 的 `wc:` 登录链接，并将签名请求进入队列，等待外部接口批准或拒绝。
 
 ## 1. 安装与启动
 
@@ -63,8 +63,9 @@ curl -X POST http://localhost:3000/connect-target \
 ## 4. 签名转发行为
 
 - 当目标 dApp 发起 `personal_sign` / `eth_signTypedData_v4` 等请求时，
-- 服务会把原始 RPC 请求转发到“启动时连接的主钱包”会话，
-- 主钱包确认后，把签名结果回传给目标 dApp。
+- 服务不会立即转发，而是先进入签名任务队列，
+- 你通过接口批准某个任务后，服务才会转发到“启动时连接的主钱包”会话，
+- 主钱包确认后，签名结果回传给目标 dApp；你也可以通过接口直接拒绝任务。
 
 ## 5. 健康检查
 
@@ -81,3 +82,28 @@ curl http://localhost:3000/target-sessions
 ```
 
 可查看当前服务进程中已恢复/活跃的目标 dApp 会话列表。
+
+## 7. 签名任务队列接口
+
+查看任务队列：
+
+```bash
+curl http://localhost:3000/sign-tasks
+```
+
+批准任务（会触发向主钱包请求签名）：
+
+```bash
+curl -X POST http://localhost:3000/sign-tasks/<taskId>/approve
+```
+
+说明：该接口会立即返回 `202 Accepted`，后台异步等待主钱包授权。  
+请随后轮询 `GET /sign-tasks` 查看任务状态从 `processing` 变为 `approved` 或 `failed`。
+
+拒绝任务：
+
+```bash
+curl -X POST http://localhost:3000/sign-tasks/<taskId>/reject \
+  -H 'content-type: application/json' \
+  -d '{"message":"manual reject"}'
+```

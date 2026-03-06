@@ -35,6 +35,26 @@ type TargetDappInfo = {
   proposalId: number;
 };
 
+type SignTaskStatus = "pending" | "processing" | "approved" | "rejected" | "failed";
+
+type SignTask = {
+  id: string;
+  createdAt: string;
+  status: SignTaskStatus;
+  topic: string;
+  requestId: number;
+  chainId: string;
+  method: string;
+  params: unknown;
+  requester: {
+    name: string;
+    url: string;
+    icons: string[];
+  } | null;
+  resolvedAt?: string;
+  error?: string;
+};
+
 const PORT = Number(process.env.PORT ?? 3000);
 const PROJECT_ID = process.env.WC_PROJECT_ID;
 const SOURCE_CHAIN_ID = process.env.SOURCE_CHAIN_ID ?? "eip155:1";
@@ -85,6 +105,7 @@ const FORWARDABLE_METHODS = new Set([
 
 let ownerState: OwnerSessionState | null = null;
 const pendingTargetInfoResolvers: Array<(info: TargetDappInfo) => void> = [];
+const signTasks = new Map<string, SignTask>();
 
 const serializeOwnerState = (state: OwnerSessionState) => ({
   topic: state.topic,
@@ -131,6 +152,20 @@ const normalizeWalletConnectUri = (rawUri: string): string => {
 
   throw new Error("Unsupported URI format. Expect wc:... or walletconnect://wc?uri=...");
 };
+
+const toTaskSummary = (task: SignTask) => ({
+  id: task.id,
+  createdAt: task.createdAt,
+  status: task.status,
+  topic: task.topic,
+  requestId: task.requestId,
+  chainId: task.chainId,
+  method: task.method,
+  params: task.params,
+  requester: task.requester,
+  resolvedAt: task.resolvedAt ?? null,
+  error: task.error ?? null,
+});
 
 const extractOwnerAccount = (
   session: SessionTypes.Struct,
@@ -339,39 +374,28 @@ const main = async () => {
       return;
     }
 
-    console.log(`[target] Forwarding ${method} to owner wallet session.`);
+    const taskId = `${event.topic}:${event.id}`;
+    const targetSession = web3wallet.getActiveSessions()[event.topic];
+    const task: SignTask = {
+      id: taskId,
+      createdAt: new Date().toISOString(),
+      status: "pending",
+      topic: event.topic,
+      requestId: event.id,
+      chainId: requestChainId,
+      method,
+      params: request.params,
+      requester: targetSession
+        ? {
+            name: targetSession.peer.metadata.name,
+            url: targetSession.peer.metadata.url,
+            icons: targetSession.peer.metadata.icons,
+          }
+        : null,
+    };
 
-    try {
-      const result = await ownerSignClient.request({
-        topic: ownerState.topic,
-        chainId: requestChainId,
-        request,
-      });
-
-      await web3wallet.respondSessionRequest({
-        topic: event.topic,
-        response: {
-          id: event.id,
-          jsonrpc: "2.0",
-          result,
-        },
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown signing error.";
-      console.error(`[target] Owner signing rejected/failed: ${message}`);
-
-      await web3wallet.respondSessionRequest({
-        topic: event.topic,
-        response: {
-          id: event.id,
-          jsonrpc: "2.0",
-          error: {
-            code: 4001,
-            message,
-          },
-        },
-      });
-    }
+    signTasks.set(taskId, task);
+    console.log(`[queue] Enqueued sign task ${taskId} (${method})`);
   });
 
   const nowInSeconds = Math.floor(Date.now() / 1000);
@@ -449,6 +473,83 @@ const main = async () => {
       };
     });
 
+  const processApprovedSignTask = async (taskId: string): Promise<void> => {
+    const task = signTasks.get(taskId);
+    if (!task || task.status !== "processing") {
+      return;
+    }
+    if (!ownerState) {
+      task.status = "failed";
+      task.resolvedAt = new Date().toISOString();
+      task.error = "Owner wallet is not connected.";
+      return;
+    }
+
+    const targetSession = web3wallet.getActiveSessions()[task.topic];
+    if (!targetSession) {
+      task.status = "failed";
+      task.resolvedAt = new Date().toISOString();
+      task.error = "Target dApp session is no longer active.";
+      return;
+    }
+
+    const pending = web3wallet
+      .getPendingSessionRequests()
+      .find((item) => item.id === task.requestId && item.topic === task.topic);
+    if (!pending) {
+      task.status = "failed";
+      task.resolvedAt = new Date().toISOString();
+      task.error = "Pending request not found or expired.";
+      return;
+    }
+
+    try {
+      const result = await ownerSignClient.request({
+        topic: ownerState.topic,
+        chainId: task.chainId,
+        request: {
+          method: task.method,
+          params: task.params,
+        },
+      });
+
+      await web3wallet.respondSessionRequest({
+        topic: task.topic,
+        response: {
+          id: task.requestId,
+          jsonrpc: "2.0",
+          result,
+        },
+      });
+
+      task.status = "approved";
+      task.resolvedAt = new Date().toISOString();
+      task.error = undefined;
+      console.log(`[queue] Approved sign task ${taskId}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown signing error.";
+      task.status = "failed";
+      task.resolvedAt = new Date().toISOString();
+      task.error = message;
+      try {
+        await web3wallet.respondSessionRequest({
+          topic: task.topic,
+          response: {
+            id: task.requestId,
+            jsonrpc: "2.0",
+            error: {
+              code: 4001,
+              message,
+            },
+          },
+        });
+      } catch {
+        // Response channel may already be expired/closed.
+      }
+      console.error(`[queue] Failed sign task ${taskId}: ${message}`);
+    }
+  };
+
   app.get("/health", (_req: Request, res: Response) => {
     const targetSessions = listTargetSessions();
     res.json({
@@ -466,6 +567,91 @@ const main = async () => {
       sessions: listTargetSessions(),
     });
   });
+
+  app.get("/sign-tasks", (_req: Request, res: Response) => {
+    const tasks = Array.from(signTasks.values())
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map(toTaskSummary);
+    res.json({
+      ok: true,
+      count: tasks.length,
+      pendingCount: tasks.filter((task) => task.status === "pending").length,
+      tasks,
+    });
+  });
+
+  app.post("/sign-tasks/:taskId/approve", async (req: Request<{ taskId: string }>, res: Response) => {
+    const taskId = req.params.taskId;
+    const task = signTasks.get(taskId);
+    if (!task) {
+      res.status(404).json({ error: "Task not found." });
+      return;
+    }
+    if (task.status !== "pending") {
+      res.status(400).json({ error: `Task already resolved with status: ${task.status}` });
+      return;
+    }
+    if (!ownerState) {
+      res.status(400).json({ error: "Owner wallet is not connected." });
+      return;
+    }
+    task.status = "processing";
+    task.error = undefined;
+    task.resolvedAt = undefined;
+    void processApprovedSignTask(taskId);
+    res.status(202).json({
+      ok: true,
+      message: "Task accepted. Waiting for owner wallet authorization asynchronously.",
+      task: toTaskSummary(task),
+    });
+  });
+
+  app.post(
+    "/sign-tasks/:taskId/reject",
+    async (req: Request<{ taskId: string }, unknown, { message?: string }>, res: Response) => {
+      const taskId = req.params.taskId;
+      const task = signTasks.get(taskId);
+      if (!task) {
+        res.status(404).json({ error: "Task not found." });
+        return;
+      }
+      if (task.status === "processing") {
+        res.status(409).json({ error: "Task is processing and cannot be rejected now." });
+        return;
+      }
+      if (task.status !== "pending") {
+        res.status(400).json({ error: `Task already resolved with status: ${task.status}` });
+        return;
+      }
+
+      const message =
+        typeof req.body?.message === "string" && req.body.message.trim()
+          ? req.body.message.trim()
+          : "User rejected the request.";
+
+      try {
+        await web3wallet.respondSessionRequest({
+          topic: task.topic,
+          response: {
+            id: task.requestId,
+            jsonrpc: "2.0",
+            error: {
+              code: 4001,
+              message,
+            },
+          },
+        });
+      } catch {
+        // Request may have expired already; still mark as rejected for audit.
+      }
+
+      task.status = "rejected";
+      task.resolvedAt = new Date().toISOString();
+      task.error = message;
+      console.log(`[queue] Rejected sign task ${taskId}`);
+      res.json({ ok: true, task: toTaskSummary(task) });
+    },
+  );
 
   app.post("/connect-target", async (req: Request<unknown, unknown, ConnectTargetRequest>, res: Response) => {
     try {
