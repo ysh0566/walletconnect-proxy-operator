@@ -1,0 +1,4 @@
+interface:
+  display_name: "WalletConnect Proxy Operator"
+  short_description: "Connect dApps and manage queued signing tasks via proxy APIs"
+  default_prompt: "Use the proxy APIs to connect target dApps and process queued sign tasks safely."
